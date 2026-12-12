@@ -79,7 +79,7 @@ public:
     // The glass is larger than the icons: 21 DIP of margin above and below
     // (BarHeight = IconSize + 2 * IconBottom) and Padding on each side.
     static constexpr float BarHeight = 100, Headroom = 72, IconSize = 58, Gap = 10, Padding = 24,
-                           CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.5f,
+                           CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.25f,
                            ExtraWidth = 200, SystemTrayWidth = IconSize;  // control center: an icon tile
     // Magnification reaches two icons on each side and none beyond.
     static constexpr float Reach = 2.8f;

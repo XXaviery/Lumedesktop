@@ -31,6 +31,7 @@ constexpr const wchar_t* BarClass = lume::window_ids::DockBarClass;
 constexpr wchar_t GhostClass[] = L"LumeNativeDockDragIcon", PreviewClass[] = L"LumeNativeDockPreview";
 constexpr UINT_PTR PreviewTimer = 0x7c3;
 constexpr UINT PreviewHoverDelayMs = 500;
+constexpr UINT_PTR HoverLeaveTimer = 0x7c5;
 constexpr UINT_PTR PreviewLeaveTimer = 0x7c4;
 constexpr UINT FrameMessage = WM_APP + 0x7c1;
 constexpr UINT PaintMessage = WM_APP + 0x7c3;
@@ -103,7 +104,7 @@ float DockWindow::Magnification(float distance, float spacing) {
     const float t = distance / (IconSize + spacing) / Reach;
     if (t >= 1) return 1;
     const float falloff = (1 - t * t) * (1 - t * t);
-    return 1 + (MaxScale - 1) * falloff;
+    return 1.f + (MaxScale - 1.f) * falloff;
 }
 std::size_t DockWindow::DropSlot(const std::vector<dock::Item>& items, float x, std::size_t skip, float spacing) {
     // Count the other pinned items whose centre lies left of x; before the
@@ -620,19 +621,20 @@ struct DockWindow::Impl {
         const double now = AnimationSeconds();
         const float dt = std::clamp(static_cast<float>(now - lastFrame), .0005f, .05f);
         lastFrame = now;
-        std::vector<dock::Item> rest;
-        for (const auto i : order) rest.push_back(items[i]);
+        float restLeft = Padding;
         const float pointerRest = layoutX.size() == items.size() ? RestOf(pointerX - barLeft) : -1e9f;
         bool moving = false;
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
             auto& m = motion[Key(items[i])];
-            const auto slot = Slot(rest, n, Spacing());
+            const float restWidth = ItemWidth(items[i]);
+            const float center = restLeft + restWidth / 2;
+            restLeft += restWidth + Spacing();
             float target = 1;
             if (i == dragged) target = removing ? 0.f : DragScale;
             else if (hovering && dragged == None && gapSlot == None && items[i].kind != dock::Kind::Separator)
-                target = Magnification(std::abs(pointerRest - (slot.x + slot.width / 2)), Spacing());
-            moving |= m.scale.Step(target, dt, MagnifyOmega, MagnifyZeta, .0005f, reducedMotion);
+                target = Magnification(std::abs(pointerRest - center), Spacing());
+            moving |= m.scale.Step(target, dt, 34.f, .90f, .0005f, reducedMotion);
             moving |= m.offset.Step(0, dt, SlideOmega, SlideZeta, .05f, reducedMotion);
             moving |= m.lift.Step(i == dragged ? DragLift : 0.f, dt, SlideOmega, SlideZeta, .05f, reducedMotion);
         }
@@ -658,7 +660,9 @@ struct DockWindow::Impl {
         // A near-transparent body over the bar keeps it hit-testable; the
         // headroom stays fully transparent and passes clicks through.
         const auto body = Physical({barLeft, Headroom, barWidth, BarHeight});
-        iconCanvas->Rounded(body, BarCornerRadius(), 0xffffff, 1.f / 255);
+        // Even the corners and wide gaps must receive pointer movement.
+        // Keep the extra input pixels confined to the bar rectangle.
+        iconCanvas->Rounded(body, 0.f, 0xffffff, 1.f / 255);
         const auto barRect = ScreenRect(body);
         const POINT barOrigin{barRect.left, barRect.top};
         const SIZE barSize{std::lround(Px(body.width)), std::lround(Px(body.height))};
@@ -1174,8 +1178,9 @@ struct DockWindow::Impl {
         return vertical && (look.edge == dock::Edge::Top || look.edge == dock::Edge::Left) ? SurfaceDepth - value : value;
     }
     void Pointer(float x, float y) {
-        hovering = dragged != None || (y >= Headroom && y <= Headroom + BarHeight && x >= barLeft && x <= barLeft + barWidth) ||
-                   (hover != None && y >= Headroom - IconSize * (MaxScale - 1));
+        // Track the whole strip independently of the clickable item, including separators.
+        hovering = dragged != None || (x >= barLeft && x <= barLeft + barWidth &&
+            y >= Headroom - IconSize * (MaxScale - 1) && y <= Headroom + BarHeight);
         pointerX = x;
         pointerY = y;
         hover = hovering ? HitAt(x, y) : None;
@@ -1510,6 +1515,11 @@ struct DockWindow::Impl {
         }
         switch (message) {
         case WM_TIMER:
+            if (w == HoverLeaveTimer) {
+                KillTimer(hwnd, HoverLeaveTimer);
+                if (self->dragged == None && self->visible) self->Leave();
+                return 0;
+            }
             if (w == PreviewTimer) {
                 KillTimer(hwnd, PreviewTimer);
                 const auto index = std::exchange(self->pendingPreview, None);
@@ -1549,6 +1559,7 @@ struct DockWindow::Impl {
         }
         case PaintMessage:self->paintPending=false;if(self->visible)self->Paint();return 0;
         case WM_MOUSEMOVE: {
+            KillTimer(hwnd, HoverLeaveTimer);
             const float x = self->Dip(l, false), y = self->Dip(l, true);
             if (self->pressed != None && Movable(self->items[self->pressed]) && (w & MK_LBUTTON)) {
                 const POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -1569,7 +1580,13 @@ struct DockWindow::Impl {
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (self->dragged == None) self->Leave();
+            // Crossing layered windows can briefly lose tracking between two icons.
+            if (self->dragged == None) {
+                // Preview dismissal has its own timer. Delay only the scale reset.
+                self->hover = None;
+                self->SyncPreview();
+                if (!SetTimer(hwnd, HoverLeaveTimer, 65, nullptr)) self->Leave();
+            }
             return 0;
         case WM_LBUTTONDOWN: {
             const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
@@ -1593,7 +1610,11 @@ struct DockWindow::Impl {
             }
             if (GetCapture() == hwnd) ReleaseCapture();
             const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
-            if (hit != None && hit == pressed && self->ports.activate) self->ports.activate(hit);
+            // The animated bar can move beneath an otherwise stationary click.
+            const bool steady = std::abs(GET_X_LPARAM(l) - self->pressPoint.x) <= self->Px(DragThreshold) &&
+                                std::abs(GET_Y_LPARAM(l) - self->pressPoint.y) <= self->Px(DragThreshold);
+            if (pressed < self->items.size() && (hit == pressed || steady) && self->ports.activate)
+                self->ports.activate(pressed);
             return 0;
         }
         case WM_CAPTURECHANGED:

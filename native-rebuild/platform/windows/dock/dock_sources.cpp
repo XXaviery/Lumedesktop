@@ -169,7 +169,9 @@ void ResolveExplorerLocations(std::vector<Window>& windows) {
     }
 }
 
-std::vector<Window> Windows() {
+// A hint only. Revalidate HWND and image before using a snapshot for activation.
+thread_local std::map<std::string, HWND> singleWindows;
+std::vector<Window> Windows(bool resolveShell = true) {
     std::vector<Window> windows;
     std::map<DWORD, std::wstring> images;
     std::pair<std::vector<Window>*, std::map<DWORD, std::wstring>*> context{&windows, &images};
@@ -193,7 +195,7 @@ std::vector<Window> Windows() {
                                 explorer && (wcscmp(name, L"CabinetWClass") == 0 || wcscmp(name, L"ExploreWClass") == 0)});
         return TRUE;
     }, reinterpret_cast<LPARAM>(&context));
-    ResolveExplorerLocations(windows);
+    if (resolveShell) ResolveExplorerLocations(windows);
     return windows;
 }
 }  // namespace
@@ -293,7 +295,13 @@ std::vector<dock::RunningApp> RunningApps() {
         [](const auto& left, const auto& right) { return left.first < right.first; });
     std::vector<dock::RunningApp> apps;
     apps.reserve(ordered.size());
-    for (auto& entry : ordered) apps.push_back(std::move(entry.second));
+    singleWindows.clear();
+    for (auto& entry : ordered) {
+        auto& app = entry.second;
+        if (app.windows.size() == 1)
+            singleWindows.emplace(PathKey(app.executable), reinterpret_cast<HWND>(app.frontWindow));
+        apps.push_back(std::move(app));
+    }
     return apps;
 }
 
@@ -383,8 +391,23 @@ bool BringForward(HWND window, bool animateActivation) {
 
 bool ActivateProgram(const std::string& executable, bool animateActivation) {
     const auto key = PathKey(executable);
+    const auto wide = OrganizerWide(executable);
+    const bool shell = DockShellLocation(wide) ||
+        _wcsicmp(std::filesystem::path(wide).filename().c_str(), L"explorer.exe") == 0;
+    // Avoid enumerating the desktop or querying Explorer tabs on a common switch.
+    // Foreground apps still need a fresh Z-order for cycling and minimizing.
+    if (!shell) {
+        const auto it = singleWindows.find(key);
+        if (it != singleWindows.end()) {
+            const HWND candidate = it->second;
+            DWORD pid = 0;
+            if (candidate != GetForegroundWindow() && GetWindowThreadProcessId(candidate, &pid) &&
+                TaskbarWindow(candidate) && PathKey(OrganizerUtf8(ImagePath(pid))) == key)
+                return BringForward(candidate, animateActivation);
+        }
+    }
     std::vector<HWND> mine;
-    for (const auto& window : Windows())
+    for (const auto& window : Windows(shell))
         if (window.key == key) mine.push_back(window.handle);
     if (mine.empty()) return false;
     const HWND foreground = GetForegroundWindow();

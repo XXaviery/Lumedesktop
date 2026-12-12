@@ -217,9 +217,9 @@ int main(int argc, char** argv) {
     Check(DockWindow::Hit(items, third.x + 5, 30) == 2, "icon hit");
     Check(DockWindow::Hit(items, DockWindow::Slot(items, 5).x, 30) != 5, "separator is not clickable");
     Check(DockWindow::Hit(items, 2, 30) == DockWindow::None, "padding is background");
-    Check(std::abs(DockWindow::Magnification(0) - DockWindow::MaxScale) < .001f &&
-          DockWindow::Magnification(DockWindow::IconSize + DockWindow::Gap) > 1.25f &&
-          DockWindow::Magnification(2 * (DockWindow::IconSize + DockWindow::Gap)) > 1.05f &&
+    Check(std::abs(DockWindow::Magnification(0) - 1.25f) < .001f &&
+          std::abs(DockWindow::Magnification(DockWindow::IconSize + DockWindow::Gap) - 1.190f) < .001f &&
+          std::abs(DockWindow::Magnification(2 * (DockWindow::IconSize + DockWindow::Gap)) - 1.060f) < .001f &&
           DockWindow::Magnification(3 * (DockWindow::IconSize + DockWindow::Gap)) == 1.f,
           "magnification reaches two neighbours on each side and none beyond");
     const auto lastPinned = DockWindow::Slot(items, 4);
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
     const RECT bounds = dock.ScreenBounds();
     restBar = bounds;
-    const int margin = MulDiv(static_cast<int>(DockWindow::BottomMargin), static_cast<int>(GetDpiForWindow(dock.Handle())), 96);
+    const int margin = MulDiv(static_cast<int>(DockWindow::BottomMargin), bounds.bottom - bounds.top, static_cast<int>(DockWindow::BarHeight));
     Check(std::abs(bounds.bottom - (monitor.rcWork.bottom - margin)) <= 1, "bar sits just above the work area bottom");
     Check(std::abs((bounds.left + bounds.right) / 2 - (monitor.rcWork.left + monitor.rcWork.right) / 2) <= 1, "bar is centred");
     Check(!(GetWindowLongPtrW(dock.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST), "dock is not topmost");
@@ -270,21 +270,50 @@ int main(int argc, char** argv) {
     SendMessageW(dock.BarHandle(), WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&implicit));
     Check((implicit.flags & SWP_NOZORDER) != 0, "glass bar rejects implicit z-order changes");
     // Hover magnifies the icon under the pointer more than its neighbours.
-    SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, DockAt(dock, third.x + third.width / 2, 40));
+    SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, IconAt(dock, 2));
     Pump(500);
-    Check(dock.ScaleOf(2) > 1.3f && dock.ScaleOf(2) > dock.ScaleOf(3) && dock.ScaleOf(3) > dock.ScaleOf(5) - .01f,
+    Check(std::abs(dock.ScaleOf(2) - 1.25f) < .005f && dock.ScaleOf(2) > dock.ScaleOf(3) && dock.ScaleOf(3) > dock.ScaleOf(5) - .01f,
           "hover magnifies the pointed icon most");
     Pump(400);
     Check(!dock.Animating(), "stationary hover stops repainting after magnification settles");
     Check(dock.Show(items, true), "switching to frosted glass keeps the hovered Dock visible");
     Pump(450);
-    Check(dock.LayersVisible() && dock.ScaleOf(2) > 1.3f && !dock.Animating(),
+    Check(dock.LayersVisible() && std::abs(dock.ScaleOf(2) - 1.25f) < .005f && !dock.Animating(),
           "frosted glass keeps hover magnification stable without a repaint loop");
     Check(dock.Show(items, false), "switching back to liquid glass keeps the hovered Dock visible");
     Pump(450);
-    Check(dock.LayersVisible() && dock.ScaleOf(2) > 1.3f && !dock.Animating(),
+    Check(dock.LayersVisible() && std::abs(dock.ScaleOf(2) - 1.25f) < .005f && !dock.Animating(),
           "liquid glass restores the same settled hover state");
     if (hoverOnly) {
+        DockAppearance wideGap{};
+        wideGap.iconSpacing = 24;
+        wideGap.transparent = true;
+        Check(dock.Show(items, wideGap), "show transparent Dock with maximum spacing");
+        Pump(350);
+        const auto a = dock.IconBounds(2), b = dock.IconBounds(3);
+        RECT layer{};
+        GetWindowRect(dock.Handle(), &layer);
+        const LPARAM gap = MAKELPARAM((a.right + b.left) / 2 - layer.left,
+                                     (a.top + a.bottom) / 2 - layer.top);
+        SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, gap);
+        Pump(450);
+        Check(dock.ScaleOf(2) > 1.15f && dock.ScaleOf(3) > 1.15f, "gap keeps both neighbours magnified");
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        Pump(20);
+        Check(dock.ScaleOf(2) > 1.15f, "brief leave does not collapse icons");
+        SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, IconAt(dock, 2));
+        Pump(400);
+        Check(dock.ScaleOf(2) > 1.20f, "re-entry cancels leave");
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        Pump(500);
+        Check(dock.ScaleOf(2) == 1.f, "real exit restores normal size");
+        const auto click = IconAt(dock, 2);
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, click);
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, click);
+        Check(activated == 2, "click dispatches on release without waiting for an animation frame");
+        activated = DockWindow::None;
+        DragBy(dock, 2, 100);
+        Check(activated == DockWindow::None, "drag does not activate an app");
         dock.Stop();
         CoUninitialize();
         if (failures) return 1;
